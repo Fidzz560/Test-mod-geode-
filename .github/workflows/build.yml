@@ -1,0 +1,116 @@
+name: Build Geode Mod dari ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - '**.zip'
+      - '.github/workflows/build-from-zip.yml'
+
+jobs:
+  extract:
+    name: Ekstrak ZIP
+    runs-on: ubuntu-latest
+    outputs:
+      mod-name: ${{ steps.unzip.outputs.mod-name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cari ZIP terbaru dan ekstrak
+        id: unzip
+        run: |
+          set -e
+          ZIP=$(git log -1 --format= --name-only --diff-filter=AM -- '*.zip' | head -n 1)
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' | head -n 1)
+          fi
+          if [ -z "$ZIP" ]; then
+            echo "::error::Tidak ada file .zip di repo. Upload ZIP project dulu."
+            exit 1
+          fi
+          echo "ZIP dipakai: $ZIP"
+
+          mkdir -p _extract
+          unzip -q -o "$ZIP" -d _extract
+
+          MODJSON=$(find _extract -name mod.json -not -path '*/build/*' | awk '{ print length, $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$MODJSON" ]; then
+            echo "::error::mod.json tidak ditemukan di dalam ZIP."
+            exit 1
+          fi
+          if ! jq empty "$MODJSON"; then
+            echo "::error::mod.json tidak valid (format JSON salah)."
+            exit 1
+          fi
+
+          SRC=$(dirname "$MODJSON")
+          mkdir -p project
+          cp -a "$SRC"/. project/
+          rm -rf project/build
+
+          NAME=$(jq -r '.name // "mod"' project/mod.json | tr ' ' '-')
+          VER=$(jq -r '.version // "v1.0.0"' project/mod.json)
+          echo "mod-name=${NAME}-${VER}" >> "$GITHUB_OUTPUT"
+          ls -la project
+
+      - name: Upload source hasil ekstrak
+        uses: actions/upload-artifact@v4
+        with:
+          name: mod-source
+          path: project
+          include-hidden-files: true
+          retention-days: 1
+
+  build:
+    name: Build ${{ matrix.config.name }}
+    needs: extract
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - name: Windows
+            os: windows-latest
+            target: Win64
+          - name: macOS
+            os: macos-latest
+            target: MacOS
+          - name: Android32
+            os: ubuntu-latest
+            target: Android32
+          - name: Android64
+            os: ubuntu-latest
+            target: Android64
+    runs-on: ${{ matrix.config.os }}
+    steps:
+      - name: Download source
+        uses: actions/download-artifact@v4
+        with:
+          name: mod-source
+          path: project
+
+      - name: Build Geode mod
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          path: project
+          sdk: given
+          combine: true
+          target: ${{ matrix.config.target }}
+
+  package:
+    name: Gabungkan jadi satu .geode
+    needs: [extract, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Combine .geode
+        id: combine
+        uses: geode-sdk/build-geode-mod/combine@main
+
+      - name: Upload hasil akhir
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.extract.outputs.mod-name }}
+          path: ${{ steps.combine.outputs.build-output }}
